@@ -142,6 +142,12 @@ count floors in one piece. Patterns that do not fit the page are tiled across se
 with 10 mm overlap. When no pattern page has room for the legend and scale bar (a tiled
 print, or a sheet that nearly fills its page), the PDF ends with a legend page.
 
+**End rings** (`js/core/tube.js`). In the 3-D view and the tube STL the end rings are always
+round, whatever the number of sides: cylinders of the tube's diameter through the polygon
+corners, with a flat lip closing the gap to each straight side. On the paper sheet they stay
+plain straight bands as long as the polygon's perimeter, so a paper ring rolled round comes
+out a little narrower than the tube diameter (4.5 % with 6 sides, 17 % with 3).
+
 **Print scale.** The printed sheet, the DXF and the press molds all follow the print
 scale, so they stay one size; the 3-D printed tube (STL) stays at design size. The mold
 plates carry a low border along the sheet outline for lining the sheet up, and their

@@ -4,16 +4,18 @@
 //   tubeViewMesh(design, compress, mode, phiOfH) -> flat-array mesh of one pose:
 //     { n, N, nV, nF, nE, pos (Float64Array xyz), faces (Uint32Array, CCW from outside),
 //       normals (unit, outward), edges (Uint32Array pairs), edgeKind (0 mountain,
-//       1 valley, 2 cut edge: the open ends, or the rims of the end rings),
+//       1 valley, 2 cut edge: the open ends, or the rims of the end rings, 3 round corner
+//       of an end ring, 4 upright between two flats of its round wall),
 //       faceEdges, edgeFaces, edgeNeed (faces per edge), faceRing (0 body, 1 bottom
-//       ring, 2 top ring), facePair (other triangle of a flat ring panel, or -1),
+//       ring, 2 top ring),
 //       height (mm, folding part: ring N above ring 0), endRings { bottom, top } (mm), zMin, zMax,
 //       endRotation (rad, top ring vs bottom ring, sense of design.twist), Hs, phis }
-//   The end rings of the printed sheet (params.ringBottom, ringTop) stand on the end polygons
-//   (see buildTube); the ground sits under the bottom ring.
+//   The end rings of the printed sheet (params.ringBottom, ringTop) are round, on the circle
+//   through the polygon corners (see buildTube); the ground sits under the bottom ring.
 //
 // Rendering (canvas 2-D): faces are painter-sorted far to near (end rings by their
-// end planes, see paintOrder; each flat ring panel filled in one path) and flat-shaded
+// end planes, see paintOrder; their many small flats overlap by a hairline so no seams
+// show, and only the uprights on their silhouette are drawn) and flat-shaded
 // with Lambert ambient + key light (the light is fixed to the camera, so
 // orbiting reads like a turntable). Outside faces take the paper tone of
 // --sheet; faces seen from inside are darker. Each crease is stroked right after
@@ -28,7 +30,7 @@
 
 import { el, fmt, clamp, debounce, fitCanvas } from '../app/util.js';
 import { cssVar, onThemeChange, PRINT } from '../ui/theme.js';
-import { buildTube, foldStates, ringHeights } from '../core/tube.js';
+import { buildTube, foldStates, ringHeights, ringStarts } from '../core/tube.js';
 import * as analysis from '../physics/analysis.js';
 import { OrbitCamera, bindOrbitControls, keyLight, parseColor, rgbCss, DEG } from './camera.js';
 
@@ -43,6 +45,9 @@ const AMBIENT = 0.58;
 const INSIDE = 0.64;                 // inside paper, relative to outside
 const VALLEY_DASH = [5, 3.5];        // px
 const NO_DASH = [];
+const LINE_WIDTH = [1.25, 1.25, 1.6, 1.1, 1.1];   // px, by edgeKind
+const EDGE_KIND = { mountain: 0, valley: 1, cut: 2, lip: 3, facet: 4 };
+const HIDDEN = 0xffff;               // edgeStyle of a line that is not drawn
 const RAIL_AT = 1.5;                 // height rail distance from the axis, in R
 const FRAME_R = 1.65;                // horizontal radius framed by the camera, in R
 const GROUND = [1.55, 1.3, 1.08];    // soft ground ellipse: ring radii in R
@@ -70,15 +75,10 @@ export function tubeViewMesh(design, compress = 0, mode = 'uniform', phiOfH = nu
   }
   const tube = buildTube(design, Hs, phis, { endRings: endRingsOf(design) });
   const { n, N } = tube;
-  const nV = tube.rings.length * n;
-  const pos = new Float64Array(3 * nV);
-  for (let k = 0; k < tube.rings.length; k++) {
-    for (let i = 0; i < n; i++) {
-      const p = tube.rings[k][i], q = 3 * (k * n + i);
-      pos[q] = p[0]; pos[q + 1] = p[1]; pos[q + 2] = p[2];
-    }
-  }
-  const vid = (v) => v[0] * n + v[1];
+  const starts = ringStarts(tube);
+  const pos = Float64Array.from(tube.rings.flat(2));
+  const nV = pos.length / 3;
+  const vid = (v) => starts[v[0]] + v[1];
 
   const nF = tube.faces.length;
   const faces = new Uint32Array(3 * nF);
@@ -93,19 +93,11 @@ export function tubeViewMesh(design, compress = 0, mode = 'uniform', phiOfH = nu
     const l = Math.hypot(nx, ny, nz);
     if (l > 1e-12) { normals[3 * f] = nx / l; normals[3 * f + 1] = ny / l; normals[3 * f + 2] = nz / l; }
   }
-  // end rings: which ring a face belongs to (0 body, 1 bottom, 2 top) and the other
-  // triangle of its flat panel (filled together, so no seam shows along the diagonal)
+  // which end ring a face belongs to (0 body, 1 bottom, 2 top)
   const faceRing = new Uint8Array(nF);
-  const facePair = new Int32Array(nF).fill(-1);
-  const panelFirst = new Map();
   for (let f = 0; f < nF; f++) {
-    const T = tube.faces[f];
-    if (T.floor === -1) faceRing[f] = 1;
-    else if (T.floor === N) faceRing[f] = 2;
-    if (T.panel === undefined) continue;
-    const g = panelFirst.get(T.panel);
-    if (g === undefined) panelFirst.set(T.panel, f);
-    else { facePair[f] = g; facePair[g] = f; }
+    const { floor } = tube.faces[f];
+    faceRing[f] = floor === -1 ? 1 : floor === N ? 2 : 0;
   }
 
   const nE = tube.edges.length;
@@ -116,7 +108,7 @@ export function tubeViewMesh(design, compress = 0, mode = 'uniform', phiOfH = nu
     const E = tube.edges[e];
     const a = vid(E.a), b = vid(E.b);
     edges[2 * e] = a; edges[2 * e + 1] = b;
-    edgeKind[e] = E.kind === 'cut' ? 2 : E.kind === 'valley' ? 1 : 0;
+    edgeKind[e] = EDGE_KIND[E.kind];
     byPair.set(a < b ? a * nV + b : b * nV + a, e);
   }
   const faceEdges = new Int32Array(3 * nF).fill(-1);
@@ -137,7 +129,7 @@ export function tubeViewMesh(design, compress = 0, mode = 'uniform', phiOfH = nu
   let endRotation = 0;
   for (let k = 0; k < N; k++) endRotation += (alt && k % 2 === 1 ? -1 : 1) * phis[k];
   return {
-    n, N, nV, nF, nE, pos, faces, normals, edges, edgeKind, faceEdges, edgeFaces, edgeNeed, faceRing, facePair,
+    n, N, nV, nF, nE, pos, faces, normals, edges, edgeKind, faceEdges, edgeFaces, edgeNeed, faceRing,
     height: tube.height, endRings: tube.endRings, zMin: tube.zMin, zMax: tube.zMax, endRotation, Hs, phis,
   };
 }
@@ -146,24 +138,21 @@ export function tubeViewMesh(design, compress = 0, mode = 'uniform', phiOfH = nu
  * Painter order: far to near by centroid depth, except that the end planes
  * z = 0 and z = height separate the end rings from the body. A ring on the far
  * side of its plane (seen from the eye) is drawn before the body, one on the
- * near side after it; inside a ring (a convex open prism) the faces seen from
- * inside go first. Both triangles of a ring panel sort as one, at its mean depth.
+ * near side after it; inside a ring (a convex open drum: round wall and lip) the
+ * faces seen from inside go first.
  *   depth: per-face sum of projected depths (larger = farther); front: 1 when the
  *   outside of the face is toward the eye; eyeZ: eye height. Returns face indices.
  */
 export function paintOrder(mesh, depth, front, eyeZ) {
   const nF = mesh.nF;
-  const key = Float64Array.from(depth);
   const pass = new Uint8Array(nF);
   for (let f = 0; f < nF; f++) {
-    const g = mesh.facePair ? mesh.facePair[f] : -1;
-    if (g >= 0) key[f] = (depth[f] + depth[g]) / 2;
     const ring = mesh.faceRing ? mesh.faceRing[f] : 0;
     if (!ring) { pass[f] = 2; continue; }
     const far = ring === 1 ? eyeZ > 0 : eyeZ < mesh.height;
     pass[f] = (far ? 0 : 3) + (front[f] ? 1 : 0);
   }
-  return Array.from({ length: nF }, (_, i) => i).sort((p, q) => pass[p] - pass[q] || key[q] - key[p]);
+  return Array.from({ length: nF }, (_, i) => i).sort((p, q) => pass[p] - pass[q] || depth[q] - depth[p]);
 }
 
 /** Heights { bottom, top } (mm) of the end rings on the printed sheet, drawn on the tube too; 0 = none. */
@@ -454,7 +443,7 @@ export function mountView3d(container, app) {
       inside.push(rgbCss(sheet, INSIDE * k));
     }
     const edgeCss = [];
-    const kinds = [[cssVar('--mountain'), PRINT.mountain], [cssVar('--valley'), PRINT.valley], [cssVar('--ink'), PRINT.cut]];
+    const kinds = [[cssVar('--mountain'), PRINT.mountain], [cssVar('--valley'), PRINT.valley], [cssVar('--ink'), PRINT.cut], [cssVar('--ink'), PRINT.cut]];
     for (const [tok, fb] of kinds) {
       const rgb = parseColor(tok || fb, parseColor(fb));
       for (let l = 1; l <= ALPHA_LEVELS; l++) edgeCss.push(rgbCss(rgb, 1, l / ALPHA_LEVELS));
@@ -506,7 +495,9 @@ export function mountView3d(container, app) {
       const f0 = m.edgeFaces[2 * e], f1 = m.edgeFaces[2 * e + 1];
       if (!((f0 >= 0 && front[f0]) || (f1 >= 0 && front[f1]))) al *= 0.6;   // seen only from inside
       const level = clamp(Math.round(al * ALPHA_LEVELS) - 1, 0, ALPHA_LEVELS - 1);
-      edgeStyle[e] = m.edgeKind[e] * ALPHA_LEVELS + level;
+      // the round wall has no creases: its uprights show only where it turns away from the eye
+      if (m.edgeKind[e] === EDGE_KIND.facet && front[f0] === front[f1]) edgeStyle[e] = HIDDEN;
+      else edgeStyle[e] = Math.min(m.edgeKind[e], EDGE_KIND.lip) * ALPHA_LEVELS + level;
     }
 
     // soft ground ellipse under the tube (only while the eye is above the ground plane)
@@ -532,9 +523,8 @@ export function mountView3d(container, app) {
     };
 
     proj = {
-      mesh: m, cam: cam.version, colors: C, P, order, fill, edgeStyle,
+      mesh: m, cam: cam.version, colors: C, P, order, front, fill, edgeStyle,
       cnt: proj && proj.cnt && proj.cnt.length === m.nE ? proj.cnt : new Uint8Array(m.nE),
-      done: proj && proj.done && proj.done.length === m.nF ? proj.done : new Uint8Array(m.nF),
       ground, groundCss, rail,
     };
   }
@@ -553,7 +543,7 @@ export function mountView3d(container, app) {
   }
 
   function draw(ctx, w) {
-    const m = mesh, C = colors, { P, order, fill, edgeStyle, cnt, done } = proj;
+    const m = mesh, C = colors, { P, order, front, fill, edgeStyle, cnt } = proj;
     if (proj.ground) {
       ctx.fillStyle = proj.groundCss;
       for (let r = 0; r < GROUND.length; r++) {
@@ -572,45 +562,52 @@ export function mountView3d(container, app) {
     let kind = -1, style = -1;
     const stroke = (e) => {
       const s = edgeStyle[e], k = m.edgeKind[e];
+      if (s === HIDDEN) return;
       if (k !== kind) {
         kind = k;
-        ctx.lineWidth = k === 2 ? 1.6 : 1.25;
+        ctx.lineWidth = LINE_WIDTH[k];
         ctx.setLineDash(k === 1 ? VALLEY_DASH : NO_DASH);
       }
       if (s !== style) { style = s; ctx.strokeStyle = C.edgeCss[s]; }
       const a = 3 * m.edges[2 * e], b = 3 * m.edges[2 * e + 1];
+      // the many short pieces of a round ring get flat ends: round ones overlap and look dotted
+      ctx.lineCap = k >= EDGE_KIND.cut && m.faceRing[m.edgeFaces[2 * e]] ? 'butt' : 'round';
       ctx.beginPath();
       ctx.moveTo(P[a], P[a + 1]);
       ctx.lineTo(P[b], P[b + 1]);
       ctx.stroke();
     };
-    const tri = (f) => {
+    // Faces far to near, each crease as soon as all its faces are drawn. The faces of an end
+    // ring that are seen from the same side never hide one another, so its lines wait until
+    // that group is done; otherwise the hairline overlap of the next flat would nick them.
+    const waiting = [];
+    const flush = () => { for (const e of waiting) stroke(e); waiting.length = 0; };
+    let group = 0;
+    for (const f of order) {
+      const ring = m.faceRing[f], g = ring ? 2 * ring + front[f] : 0;
+      if (g !== group) { flush(); group = g; }
       const a = 3 * m.faces[3 * f], b = 3 * m.faces[3 * f + 1], c = 3 * m.faces[3 * f + 2];
+      ctx.beginPath();
       ctx.moveTo(P[a], P[a + 1]);
       ctx.lineTo(P[b], P[b + 1]);
       ctx.lineTo(P[c], P[c + 1]);
       ctx.closePath();
-    };
-    const settle = (f) => {                  // creases whose faces are now all drawn
-      done[f] = 1;
-      for (let j = 0; j < 3; j++) {
-        const e = m.faceEdges[3 * f + j];
-        if (e >= 0 && ++cnt[e] === m.edgeNeed[e]) stroke(e);
-      }
-    };
-    done.fill(0);
-    for (let o = 0; o < order.length; o++) {
-      const f = order[o];
-      if (done[f]) continue;
-      const g = m.facePair[f];               // other half of a flat ring panel: one fill, no seam
-      ctx.beginPath();
-      tri(f);
-      if (g >= 0) tri(g);
       ctx.fillStyle = fill[f];
       ctx.fill();
-      settle(f);
-      if (g >= 0) settle(g);
+      if (ring) {                            // cover the seams between its small flats
+        if (kind !== -1) { ctx.setLineDash(NO_DASH); kind = -1; }
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = fill[f];
+        style = -1;
+        ctx.stroke();
+      }
+      for (let j = 0; j < 3; j++) {
+        const e = m.faceEdges[3 * f + j];
+        if (e < 0 || ++cnt[e] !== m.edgeNeed[e]) continue;
+        if (ring) waiting.push(e); else stroke(e);
+      }
     }
+    flush();
     for (let e = 0; e < m.nE; e++) if (m.edgeNeed[e] === 0) stroke(e);
     ctx.setLineDash(NO_DASH);
     drawRail(ctx, w);

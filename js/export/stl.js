@@ -10,15 +10,16 @@
 //                          vertices (after welding), openEdges, degenerate }
 //   tubeMesh(design, opts) -> { positions: Float64Array, triangles: Uint32Array, header,
 //                               wall, wallRequested, clamped, clearRadius, splitVertices,
-//                               thickness: { min, max } }   (mm, wall measured normal to each face)
+//                               thickness: { min, max }, outerTriangles }   (mm, wall measured normal
+//                               to each face; the outer surface is the first outerTriangles triangles)
 //   moldMesh(layout, which) -> { positions, triangles, header, ridges, borders,
 //                                shells: [{ start, count, role: 'slab' | 'ridge' | 'border' }] }
 //   binarySTL(mesh, header) -> ArrayBuffer    80-byte ASCII header, uint32 count, 50 bytes/triangle
 //
 // Tube. Outer surface = buildTube() at foldStates(design, compress, mode, phiOfH),
-// with the end rings of the sheet standing on the two end polygons (prisms of
-// the bottom ring's height below ring 0 and the top ring's above ring N), triangles counter-clockwise
-// seen from outside. The inner surface has the same
+// with a round end ring at each end (a cylinder through the polygon corners, the bottom
+// ring's height below ring 0 and the top ring's above ring N, and the flat lip that joins
+// it to the polygon), triangles counter-clockwise seen from outside. The inner surface has the same
 // topology (apart from split folds, below); each vertex moves inward to the point that puts every incident face
 // plane `wall` behind the outer one as closely as possible (weighted least
 // squares, see wallOffset). Kresling ring vertices join six faces folded up to
@@ -27,17 +28,17 @@
 // and 0.3-0.6 x wall on the 12-gon disc; the fit keeps the body of every preset
 // at about 0.9-1.5 x wall when deployed. Where one shared inner vertex still
 // leaves a face thinner than SPLIT_BELOW x wall and the vertex joins two floors (a
-// polygon fold, or where an end ring meets the body), each floor gets its own
+// polygon fold), each floor gets its own
 // inner vertex and a band of triangles joins the two along the fold. That was
-// needed where an end ring meets the 12-gon disc (0.45 x wall with 60 mm rings)
-// and with same-hand floors (0.03-0.6 x wall: the floor above a ring is a
+// needed with same-hand floors (0.03-0.6 x wall: the floor above a ring is a
 // half-turn copy of the floor below, which forces one shared offset straight
 // inward); with it every preset keeps 0.8 x wall or more in both stackings.
 // Offsets are capped at MITER_MAX x wall, half the shortest edge at the vertex
-// and 0.9 x the clear radius; the upright edge of an end ring (as short as the
-// ring is tall) only limits the vertical part, to half its length. At the two open rings
-// (the rim of each end ring, or ring 0 / ring N where there is none) the offset stays in
-// the end plane, so the ends are flat (z = -bottom ring and z = height + top ring)
+// and 0.9 x the clear radius. At ring 0 and ring N the offset stays in
+// the end plane. End rings need no fit: their inner surface is the cylinder one wall
+// inside the outer one and the plane one wall behind the lip, joined to the body's inner
+// edge by a band. A ring no taller than the wall has no room for a bore of its own and is
+// a solid plate with the lip's opening. The ends are flat (z = -bottom ring and z = height + top ring)
 // and are closed by planar annular strips. Indexed construction: every edge
 // belongs to exactly two triangles with opposite directions; signed volume > 0.
 // The wall is capped at WALL_CLEAR_MAX x the clear radius (closest approach of
@@ -58,7 +59,7 @@
 // Invalid input (invalid design, missing layout, unknown plate) throws an Error
 // whose message can be shown to the user as is.
 
-import { buildTube, foldStates, ringHeights } from '../core/tube.js';
+import { buildTube, foldStates, ringHeights, ringStarts, circleSteps } from '../core/tube.js';
 import { APP_NAME } from '../core/params.js';
 
 export const MOLD_SINK = 0.05;        // mm a ridge prism reaches down into the slab
@@ -70,6 +71,7 @@ const LSQ_REG = 1e-3;                 // weak pull toward the vertex normal (kee
 const LSQ_UNDER = 4;                  // extra weight on faces whose wall came out too thin
 const LSQ_PASSES = 6;
 const WELD_TOL = 1e-5;                // mm, vertex welding in meshStats
+const PLATE_TOL = 1e-3;               // mm, an end ring taller than the wall by less than this is a solid plate
 const MIN_WALL = 0.01;                // mm, the clear-radius cap never goes below this
 
 // ── tube ────────────────────────────────────────────────────────────────────
@@ -94,13 +96,10 @@ export function tubeMesh(design, opts = {}) {
   const endRings = ringHeights(o.endRings === undefined ? { bottom: prm.ringBottom, top: prm.ringTop } : o.endRings);
   const tube = buildTube(design, Hs, phis, { endRings });
   const { n, N, rings } = tube;
-  const nv = rings.length * n;                   // outer vertices; the inner copy of v is v + nv
-  // open rings, kept flat when offset: the rim of each end ring, else ring 0 / ring N
-  const openBottom = tube.rimBottom === null ? 0 : tube.rimBottom;
-  const openTop = tube.rimTop === null ? N : tube.rimTop;
-  const openRing = (k) => k === openBottom || k === openTop;
+  // the folding part first (rings 0..N); the end rings are added to it below
+  const nv = (N + 1) * n;                        // its outer vertices; the inner copy of v is v + nv
   const pos = new Float64Array(6 * nv);
-  for (let k = 0; k < rings.length; k++) {
+  for (let k = 0; k <= N; k++) {
     for (let i = 0; i < n; i++) {
       const p = rings[k][i], q = 3 * (k * n + i);
       pos[q] = p[0]; pos[q + 1] = p[1]; pos[q + 2] = p[2];
@@ -109,10 +108,11 @@ export function tubeMesh(design, opts = {}) {
   for (let q = 0; q < 3 * nv; q++) {
     if (!Number.isFinite(pos[q])) throw new Error('The tube shape at this fold state is not finite.');
   }
-  const F = tube.faces.length;
+  const bodyFaces = tube.faces.filter((fc) => fc.floor >= 0 && fc.floor < N);
+  const F = bodyFaces.length;
   const outer = new Uint32Array(3 * F);
   for (let j = 0; j < F; j++) {
-    const fv = tube.faces[j].v;
+    const fv = bodyFaces[j].v;
     for (let m = 0; m < 3; m++) outer[3 * j + m] = fv[m][0] * n + fv[m][1];
   }
 
@@ -136,6 +136,7 @@ export function tubeMesh(design, opts = {}) {
   // wall, capped so the inner surface cannot reach the axis
   let clear = Infinity;
   for (const e of tube.edges) {
+    if (e.a[0] > N || e.b[0] > N) continue;      // the end rings are the widest part
     clear = Math.min(clear, axisDistance(rings[e.a[0]][e.a[1]], rings[e.b[0]][e.b[1]]));
   }
   const wall = Math.min(requested, Math.max(MIN_WALL, WALL_CLEAR_MAX * clear));
@@ -143,35 +144,30 @@ export function tubeMesh(design, opts = {}) {
 
   // inner vertices: one per outer vertex (v + nv), placed by wallOffset. Where that
   // shared inner vertex leaves the wall thinner than SPLIT_BELOW x wall and the vertex
-  // joins exactly two floors (a polygon fold, or where an end ring meets the body),
-  // each floor gets its own inner vertex and a band of triangles joins the two along
+  // joins two floors (a polygon fold), each floor gets its own inner vertex and a band of triangles joins the two along
   // the fold (below). Same-hand floors need this: the floor above a ring is a
   // half-turn copy of the floor below, which forces one shared offset to point
   // straight inward, so nearly flat panels kept almost no wall.
   const tiny = 1e-12 * Math.max(1, design.R * design.R);
-  const faceFloor = Int32Array.from(tube.faces, (fc) => fc.floor);
+  const faceFloor = Int32Array.from(bodyFaces, (fc) => fc.floor);
   const upper = new Int32Array(nv).fill(-1);     // inner vertex of the upper floor at a split vertex
   const upperFloor = new Int32Array(nv);
   const extra = [];                              // xyz of those extra inner vertices
   let thickMin = Infinity, thickMax = 0, splits = 0;
   const near = [];                               // incident faces of the current vertex
-  for (let k = 0; k < rings.length; k++) {
-    const end = openRing(k);
+  for (let k = 0; k <= N; k++) {
+    const end = k === 0 || k === N;              // kept flat when offset
     for (let i = 0; i < n; i++) {
       const v = k * n + i, q = 3 * v;
       near.length = 0;
-      let edgeMin = Infinity, upright = Infinity;
+      let edgeMin = Infinity;
       for (let r = start[v]; r < start[v + 1]; r++) {
         const j = incident[r], f = 3 * j;
         const fl = Math.hypot(fnrm[f], fnrm[f + 1], fnrm[f + 2]);
         for (let m = 0; m < 3; m++) {
           const u = outer[f + m];
           if (u === v) continue;
-          const d = Math.sqrt(dist2(pos, u, v));
-          // the upright edge of an end ring (rim vertex straight above/below an end-ring
-          // vertex) is as short as the ring is tall; it only limits the vertical offset
-          if (u % n === i && (Math.floor(u / n) > N) !== (k > N)) upright = Math.min(upright, d);
-          else edgeMin = Math.min(edgeMin, d);
+          edgeMin = Math.min(edgeMin, Math.sqrt(dist2(pos, u, v)));
         }
         if (fl > tiny) near.push({ x: fnrm[f] / fl, y: fnrm[f + 1] / fl, z: fnrm[f + 2] / fl, area: fl, thin: false, floor: faceFloor[j] });
       }
@@ -180,7 +176,7 @@ export function tubeMesh(design, opts = {}) {
       // [dx, dy, dz, thinnest wall, thickest wall] over the faces
       const solve = (faces, mx, my, mz) => {
         for (const fc of faces) fc.thin = false;
-        if (end) mz = 0;                         // kept in the end plane on the two open rings
+        if (end) mz = 0;                         // kept in the end plane
         let len = Math.hypot(mx, my, mz);
         if (!(len > tiny)) {                     // degenerate (flat) neighbourhood: go radially
           mx = pos[q]; my = pos[q + 1]; mz = 0;
@@ -189,8 +185,6 @@ export function tubeMesh(design, opts = {}) {
         let [dx, dy, dz] = wallOffset(faces, mx / len, my / len, mz / len, wall, end);
         const dl = Math.hypot(dx, dy, dz);
         if (dl > capLen) { dx *= capLen / dl; dy *= capLen / dl; dz *= capLen / dl; }
-        // keep the inner copy of a short end ring from folding over (rims are planar: dz = 0)
-        if (Math.abs(dz) > EDGE_FRACTION * upright) dz = Math.sign(dz) * EDGE_FRACTION * upright;
         let lo = Infinity, hi = 0;
         for (const fc of faces) { const th = fc.x * dx + fc.y * dy + fc.z * dz; lo = Math.min(lo, th); hi = Math.max(hi, th); }
         return [dx, dy, dz, lo, hi];
@@ -222,11 +216,14 @@ export function tubeMesh(design, opts = {}) {
       }
     }
   }
-  const all = extra.length ? new Float64Array(6 * nv + extra.length) : pos;
-  if (extra.length) { all.set(pos); all.set(extra, 6 * nv); }
+  const added = endRingShells(tube, wall, nv, 2 * nv + extra.length / 3);
+  const all = new Float64Array(6 * nv + extra.length + added.positions.length);
+  all.set(pos); all.set(extra, 6 * nv); all.set(added.positions, 6 * nv + extra.length);
+  if (added.thinnest < thickMin) thickMin = added.thinnest;
   const innerOf = (v, j) => (upper[v] >= 0 && faceFloor[j] === upperFloor[v] ? upper[v] : v + nv);
 
-  // rim: directed outer edges u -> w with no reverse (the two end rings)
+  // rim: directed outer edges u -> w with no reverse, at the ends without an end ring
+  // (an end ring brings its own)
   const M = 2 * nv;
   const directed = new Set();
   for (let j = 0; j < F; j++) {
@@ -236,7 +233,8 @@ export function tubeMesh(design, opts = {}) {
   for (let j = 0; j < F; j++) {
     for (let m = 0; m < 3; m++) {
       const u = outer[3 * j + m], w = outer[3 * j + (m + 1) % 3];
-      if (!directed.has(w * M + u)) rim.push(u, w);
+      if (directed.has(w * M + u)) continue;
+      if ((u < n ? tube.rimBottom : tube.rimTop) === null) rim.push(u, w);
     }
   }
 
@@ -260,11 +258,13 @@ export function tubeMesh(design, opts = {}) {
     }
   }
 
-  const T = 2 * F + rim.length + band.length / 3;   // outer + inner + 2 per rim edge + band
+  const T = 2 * F + rim.length + (band.length + added.outer.length + added.inner.length) / 3;   // outer + inner + 2 per rim edge + band + end rings
   const tri = new Uint32Array(3 * T);
   let t = 0;
   const put = (a, b, d) => { tri[t++] = a; tri[t++] = b; tri[t++] = d; };
   for (let j = 0; j < F; j++) put(outer[3 * j], outer[3 * j + 1], outer[3 * j + 2]);
+  for (let q = 0; q < added.outer.length; q++) tri[t++] = added.outer[q];
+  const outerTriangles = t / 3;
   for (let j = 0; j < F; j++) put(innerOf(outer[3 * j], j), innerOf(outer[3 * j + 2], j), innerOf(outer[3 * j + 1], j));
   for (let r = 0; r < rim.length; r += 2) {
     // end-cap quad w -> u -> iu -> iw runs against both rims; split on the shorter diagonal
@@ -273,14 +273,66 @@ export function tubeMesh(design, opts = {}) {
     else { put(w, u, iw); put(u, iu, iw); }
   }
   for (let b = 0; b < band.length; b += 3) put(band[b], band[b + 1], band[b + 2]);
+  for (let q = 0; q < added.inner.length; q++) tri[t++] = added.inner[q];
 
   const header = tubeHeader(design, wall, clamped, tube.endRings, stateTag(c, mode));
   return {
     positions: all, triangles: tri, header, endRings: tube.endRings,
     wall, wallRequested: requested, clamped, clearRadius: clear,
     thickness: { min: Number.isFinite(thickMin) ? thickMin : 0, max: thickMax },
-    splitVertices: splits,
+    splitVertices: splits, outerTriangles,
   };
+}
+
+/**
+ * The solid end rings of buildTube(), to be joined to the folding part: its outer
+ * vertices are numbered ring * n + i, the inner copies nv higher, and the vertices added
+ * here start at `first`. outer: the round wall and lip as buildTube has them; inner: the
+ * bore one wall further in, the plane one wall behind the lip, the band from there to the
+ * folding part's inner edge, and the flat end. A ring no taller than the wall is a plate:
+ * no bore, and its end face runs from the circle to the lip's opening.
+ * Returns { positions, outer, inner (vertex triples), thinnest (mm, Infinity without rings) }.
+ */
+function endRingShells(tube, wall, nv, first) {
+  const { n, N, rings } = tube;
+  const m = circleSteps(n), M = n * m;
+  const starts = ringStarts(tube);
+  const positions = rings.slice(N + 1).flat(2);
+  const outer = [], inner = [];
+  const id = ([k, i]) => (k <= N ? k * n + i : first + starts[k] - nv + i);
+  for (const f of tube.faces) if (f.floor < 0 || f.floor >= N) outer.push(...f.v.map(id));
+  let thinnest = Infinity;
+  const mirrored = rings[0][0][0] * rings[0][1][1] - rings[0][0][1] * rings[0][1][0] < 0;
+  for (const [k, rim, side] of [[0, tube.rimBottom, -1], [N, tube.rimTop, 1]]) {
+    if (rim === null) continue;
+    const z0 = rings[k][0][2], e = side < 0 ? tube.endRings.bottom : tube.endRings.top;
+    const plate = e < wall + PLATE_TOL;
+    const depth = plate ? e : wall;              // of the lip
+    thinnest = Math.min(thinnest, depth, wall);
+    const shrink = 1 - wall / Math.cos(Math.PI / M) / tube.radius;   // flats one wall apart
+    const circle = (z) => {
+      const at = first + positions.length / 3;
+      for (const [x, y] of rings[rim]) positions.push(x * shrink, y * shrink, z);
+      return (j) => at + (j % M);
+    };
+    const D = circle(z0 + side * depth);         // behind the lip
+    const E = plate ? D : circle(z0 + side * e); // at the open end
+    const O = (j) => id([rim, j % M]);
+    const I = (i) => k * n + (i % n) + nv;       // inner edge of the folding part
+    // written for an unmirrored bottom ring; the top one and a mirrored tube are reflections
+    const flip = (side > 0) !== mirrored;
+    const put = (a, b, c) => { if (flip) inner.push(a, c, b); else inner.push(a, b, c); };
+    for (let j = 0; j < M; j++) {
+      if (!plate) { put(E(j), D(j + 1), E(j + 1)); put(E(j), D(j), D(j + 1)); }
+      put(O(j + 1), O(j), E(j)); put(O(j + 1), E(j), E(j + 1));
+    }
+    for (let i = 0; i < n; i++) {
+      const a = i * m, b = a + m;
+      for (let q = 1; q < m; q++) put(D(a), D(a + q + 1), D(a + q));
+      put(D(b), D(a), I(i)); put(D(b), I(i), I(i + 1));
+    }
+  }
+  return { positions, outer, inner, thinnest };
 }
 
 /**
@@ -289,7 +341,7 @@ export function tubeMesh(design, opts = {}) {
  * minimises sum A_f (n_f . d - wall)^2 + reg |d - wall m|^2, re-weighting faces
  * that came out thinner than `wall` (LSQ_UNDER) so the wall errs on the thick
  * side. Exact where up to three faces meet; best fit at the six-face ring
- * vertices. `planar` keeps dz = 0 (the open rings). Falls back to the plain normal
+ * vertices. `planar` keeps dz = 0 (ring 0 and ring N). Falls back to the plain normal
  * rule wall / max(0.5, cos theta) along m if the solution does not point inward.
  * faces: [{ x, y, z (unit normal), area, thin }], m: unit area-weighted normal.
  */
