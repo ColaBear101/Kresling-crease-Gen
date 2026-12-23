@@ -60,7 +60,7 @@ is never needed.
 | `js/core/design.js` | `computeDesign(params)` → design (see §4), `convertMode`, `bistableAngleWindow`, `foldedHeightWindow`, `foldAnglesAt` |
 | `js/core/pattern.js` | `buildPattern(design)` → pattern of the WHOLE stack on one sheet (`floors` = floors × stack count, `creaseSpacing`; segments with kind/family/tab/len/full, outline (the sheet rectangle), vertices, width, height, rowY, rings {bottom, top}, endKind, body, seams, tabs, totals, area); `clipConvex`, `polygonArea` |
 | `js/core/layout.js` | `layoutPattern(pattern, params)` → page placement, `fits`, `info` rect, `tiles`; `autoFitPercent`; `INFO_H`, `TILE_OVERLAP` |
-| `js/core/tube.js` | `buildTube(design, Hs, phis, { endRings })` (end rings: one height or `{ bottom, top }`; upright prisms on the end polygons, one rim ring each after ring N (`rimBottom`, `rimTop`), `zMin`/`zMax`), `ringHeights(spec)`, `foldStates(design, compress, mode, phiOfH)`, `point` |
+| `js/core/tube.js` | `buildTube(design, Hs, phis, { endRings })` (end rings: one height or `{ bottom, top }`; always round: cylinders through the polygon corners plus a flat lip to the polygon sides, a lip ring and a rim ring each after ring N (`rimBottom`, `rimTop`), `zMin`/`zMax`), `ringHeights(spec)`, `circleSteps(n)`, `ringStarts(tube)`, `foldStates(design, compress, mode, phiOfH)`, `point` |
 | `js/core/mold.js` | `moldLayout(pattern, params)` → ridge segments for the two embossing plates, at the print scale, ridge width limited to the crease spacing, plus the registration `border` on the sheet outline; `moldNotes(layout)` |
 | `js/core/info.js` | `infoLines(design, pattern, layout)`, `LEGEND`, `SCALE_BAR_MM` |
 | `js/physics/mechanics.js` | floor energy model (CST panels + hinges): `makeFloorModel`, `floorEnergy`, `relaxTwist`, `energyPath`, `analysePath`, `makePoseEnergy`, `hessian6`, `jacobiEigen`, `panelBucklingStrain`, `hingeStiffness`, `wrapAngle` |
@@ -178,7 +178,7 @@ CONTINUOUS, DASHED, DASHDOT; LINE entities.
 `js/export/json.js`: `designFile(params)` → string `{ app, version, params }`;
 `readDesignFile(text)` → `{ ok, params, ignored, source, notes }` | `{ ok: false, error }` (validate, normalise; presets exported by Kresling-crease-Gen are converted crease for crease, `source: 'crease-gen'`).
 `js/export/stl.js`: `tubeSTL(design, { compress = 0, mode = 'uniform', wall, phiOfH, endRings = { bottom: params.ringBottom, top: params.ringTop } })` →
-`ArrayBuffer` (binary STL, closed solid with wall thickness, outward normals, mm, with the end rings);
+`ArrayBuffer` (binary STL, closed solid with wall thickness, outward normals, mm, with the round end rings);
 `moldSTL(moldLayout, which)` → `ArrayBuffer` ('mountain' | 'valley': base slab + one closed
 prism per ridge). `meshStats(arrayBuffer)` → `{ triangles, volume, watertight, bbox }`.
 

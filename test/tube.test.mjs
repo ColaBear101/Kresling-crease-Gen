@@ -1,7 +1,7 @@
 // 3-D tube mesh and mold layout checks.
 import { computeDesign } from '../js/core/design.js';
 import { buildPattern } from '../js/core/pattern.js';
-import { buildTube, foldStates, point, ringHeights } from '../js/core/tube.js';
+import { buildTube, foldStates, point, ringHeights, circleSteps } from '../js/core/tube.js';
 import { moldLayout, moldNotes, MOLD_MARGIN, RIDGE_FILL } from '../js/core/mold.js';
 import { DEFAULTS, PRESETS, normalizeParams, migrateParams, schemaFor } from '../js/core/params.js';
 import { sub, cross, dot, norm } from '../js/core/kresling.js';
@@ -56,62 +56,74 @@ test('sequential folding collapses the top floor first', () => {
 
 for (const stacking of ['alternate', 'helical']) {
   for (const chir of [1, -1]) {
-    test(`end rings stand upright on the end polygons (${stacking}, chir ${chir})`, () => {
-      const e = 15;
-      const d = computeDesign(P({ stacking, chir, stack: 2, ext: e }));
-      const N = d.totalFloors, n = d.n;
-      for (const c of [0, 0.5, 1]) {
-        const { Hs, phis } = foldStates(d, c);
-        const bare = buildTube(d, Hs, phis);
-        const t = buildTube(d, Hs, phis, { endRings: e });
-        eq(t.rings.length, N + 3, 'two rims added');
-        eq(t.faces.length, bare.faces.length + 4 * n, 'two triangles per polygon edge at each end');
-        eq(t.endRings.bottom, e); eq(t.endRings.top, e); eq(t.rimBottom, N + 1); eq(t.rimTop, N + 2); near(t.zMin, -e, 1e-12); near(t.zMax, t.height + e, 1e-12); near(t.height, bare.height, 1e-12);
-        for (let i = 0; i < n; i++) {
-          const [b, p0] = [t.rings[N + 1][i], t.rings[0][i]], [top, pN] = [t.rings[N + 2][i], t.rings[N][i]];
-          near(b[0], p0[0], 1e-12); near(b[1], p0[1], 1e-12); near(b[2], p0[2] - e, 1e-12);
-          near(top[0], pN[0], 1e-12); near(top[1], pN[1], 1e-12); near(top[2], pN[2] + e, 1e-12);
-        }
-        // ring faces: vertical, outward; every face of the mesh still CCW from outside
-        for (const f of t.faces) {
-          const [A, B, C] = f.v.map((v) => point(t, v));
-          const nrm = cross(sub(B, A), sub(C, A));
-          if (f.floor === -1 || f.floor === N) {
-            near(nrm[2] / norm(nrm), 0, 1e-12, 'ring face is vertical');
-            ok(dot(nrm, [(A[0] + B[0] + C[0]) / 3, (A[1] + B[1] + C[1]) / 3, 0]) > 0, 'ring face points outward');
+    for (const sides of [3, 6, 20]) {
+      test(`end rings are circles through the polygon corners (${stacking}, chir ${chir}, ${sides} sides)`, () => {
+        const e = 15;
+        const d = computeDesign(P({ stacking, chir, stack: 2, ext: e, n: sides }));
+        ok(d.valid, 'valid design');
+        const N = d.totalFloors, n = d.n, m = circleSteps(n), M = n * m;
+        ok(M >= 96, `${M} points round the circle`);
+        for (const c of [0, 0.5, 1]) {
+          const { Hs, phis } = foldStates(d, c);
+          const bare = buildTube(d, Hs, phis);
+          const t = buildTube(d, Hs, phis, { endRings: e });
+          eq(t.endRings.bottom, e); eq(t.endRings.top, e);
+          near(t.zMin, -e, 1e-12); near(t.zMax, t.height + e, 1e-12); near(t.height, bare.height, 1e-12);
+          for (const [rim, k, z] of [[t.rimBottom, 0, -e], [t.rimTop, N, t.height + e]]) {
+            eq(t.rings[rim].length, M, 'the rim does not depend on the polygon sides');
+            t.rings[rim].forEach((p, j) => {
+              near(Math.hypot(p[0], p[1]), d.R, 1e-9, 'rim point on the circle'); near(p[2], z, 1e-9);
+              const q = t.rings[rim][(j + 1) % M];
+              near(norm(sub(p, q)), 2 * d.R * Math.sin(Math.PI / M), 1e-9, 'evenly spaced');
+              if (j % m === 0) {                    // straight above / below a polygon corner
+                const c0 = t.rings[k][j / m];
+                near(p[0], c0[0], 1e-9); near(p[1], c0[1], 1e-9);
+              }
+            });
           }
+          // ring faces: the upright wall faces outward, the flat lip toward the folding part
+          for (const f of t.faces) {
+            if (f.floor !== -1 && f.floor !== N) continue;
+            const [A, B, C] = f.v.map((v) => point(t, v));
+            const nrm = cross(sub(B, A), sub(C, A));
+            ok(norm(nrm) > 0, 'no empty face');
+            if (f.lip) near(nrm[2] / norm(nrm), f.floor === -1 ? 1 : -1, 1e-9, 'lip is flat and faces the folding part');
+            else {
+              near(nrm[2] / norm(nrm), 0, 1e-9, 'ring wall is vertical');
+              ok(dot(nrm, [A[0] + B[0] + C[0], A[1] + B[1] + C[1], 0]) > 0, 'ring wall faces outward');
+            }
+          }
+          // closed surface except the two rims: every other directed edge has its reverse
+          const dir = new Set();
+          for (const f of t.faces) for (let q = 0; q < 3; q++) dir.add(`${f.v[q]}>${f.v[(q + 1) % 3]}`);
+          eq(dir.size, 3 * t.faces.length, 'no directed edge used twice');
+          let open = 0;
+          for (const k of dir) { const [a, b] = k.split('>'); if (!dir.has(`${b}>${a}`)) open++; }
+          eq(open, 2 * M, 'only the rims are open');
+          for (const E of t.edges) {
+            if (E.family === 'end') { eq(E.kind, d.folds.end, 'end-ring fold'); near(norm(sub(point(t, E.a), point(t, E.b))), d.a, 1e-9); }
+            if (E.family === 'rim') eq(E.kind, 'cut', 'rim is a cut edge');
+          }
+          eq(t.edges.filter((E) => E.family === 'rim').length, 2 * M);
+          for (const E of bare.edges) if (E.family === 'end') eq(E.kind, 'cut', 'no rings: the ends are cut edges');
         }
-        // closed surface except the two rims: every other directed edge has its reverse
-        const id = (v) => v[0] * n + v[1];
-        const dir = new Set();
-        for (const f of t.faces) for (let m = 0; m < 3; m++) dir.add(`${id(f.v[m])}>${id(f.v[(m + 1) % 3])}`);
-        let open = 0;
-        for (const k of dir) { const [a, b] = k.split('>'); if (!dir.has(`${b}>${a}`)) open++; }
-        eq(open, 2 * n, 'only the rims are open');
-        // the fold where a ring meets the body is an end-ring fold; the rims are cuts; all polygon length
-        for (const E of t.edges) {
-          if (E.family === 'end') eq(E.kind, d.folds.end, 'end-ring fold');
-          if (E.family === 'rim') eq(E.kind, 'cut', 'rim is a cut edge');
-          if (E.family === 'end' || E.family === 'rim') near(norm(sub(point(t, E.a), point(t, E.b))), d.a, 1e-9);
-        }
-        eq(t.edges.filter((E) => E.family === 'rim').length, 2 * n);
-        for (const E of bare.edges) if (E.family === 'end') eq(E.kind, 'cut', 'no rings: the ends are cut edges');
-      }
-    });
+      });
+    }
   }
 }
 
 test('3-D view mesh shows the end rings of the sheet with the ground under them', () => {
   const d = computeDesign(P({ ext: 20 }));
   const m = tubeViewMesh(d, 0, 'uniform', null);
-  eq(m.nV, (d.totalFloors + 3) * d.n);
+  const M = d.n * circleSteps(d.n);
+  eq(m.nV, (d.totalFloors + 1) * d.n + 2 * (2 * M - d.n), 'polygon rings, then a lip circle (it shares the polygon corners) and a rim circle per end');
   near(m.zMin, -20, 1e-12); near(m.zMax, d.lengths.deployed + 20, 1e-9); near(m.height, d.lengths.deployed, 1e-9);
   let cuts = 0;
   for (let e = 0; e < m.nE; e++) {
     if (m.edgeKind[e] === 2) { cuts++; eq(m.edgeNeed[e], 1, 'a rim borders one face'); }
-    else eq(m.edgeNeed[e], 2, 'every fold borders two faces');
+    else eq(m.edgeNeed[e], 2, 'every other edge borders two faces');
   }
-  eq(cuts, 2 * d.n, 'the rims are the only cut edges');
+  eq(cuts, 2 * M, 'the rims are the only cut edges');
   const none = tubeViewMesh(computeDesign(P({ ext: 0 })), 0, 'uniform', null);
   eq(none.nV, (d.totalFloors + 1) * d.n); eq(none.zMin, 0);
 });
@@ -126,19 +138,35 @@ test('tube STL carries the end rings: closed shell from -ext to height + ext', (
     eq(s1.degenerate, 0, `${key} no degenerate triangles`);
     near(s1.bbox.min[2], -20, 1e-3, `${key} bottom ring`); near(s1.bbox.max[2], d.lengths.deployed + 20, 1e-3, `${key} top ring`);
     near(s0.bbox.min[2], 0, 1e-3); near(s0.bbox.max[2], d.lengths.deployed, 1e-3);
-    // the two rings add about a thin prism wall of polygon perimeter x wall x 2 ext
-    const w = ringed.wall, shell = d.n * d.a * w - d.n * w * w * Math.tan(Math.PI / d.n);
-    const added = s1.volume - s0.volume, expect = shell * 2 * 20;
-    // (the difference also counts the floor walls next to the rings, which are offset differently
-    // with a ring there and without one, so it is checked loosely; the shell check below is tight)
-    ok(Math.abs(added - expect) < 0.15 * expect, `${key}: rings add ${added.toFixed(0)} mm3, about ${expect.toFixed(0)}`);
+    // each ring adds a round tube wall, 20 mm tall, and the flat lip that reaches in to the polygon
+    const w = ringed.wall, R = d.R, ri = R - w;
+    const hole = d.n * d.a * (R * Math.cos(Math.PI / d.n)) / 2 - d.n * d.a * w;   // bore through the lip, roughly
+    const added = s1.volume - s0.volume, expect = 2 * (Math.PI * (R * R - ri * ri) * 20 + (Math.PI * ri * ri - hole) * w);
+    ok(Math.abs(added - expect) < 0.05 * expect, `${key}: rings add ${added.toFixed(0)} mm3, about ${expect.toFixed(0)}`);
     ok(ringed.header.includes('rings 20') && !plain.header.includes('rings'), `${key} header`);
     eq(ringed.endRings.bottom, 20); eq(ringed.endRings.top, 20); eq(plain.endRings.bottom + plain.endRings.top, 0);
     ok(ringed.thickness.min > 0.5 * w, `${key}: wall stays above half the nominal (${ringed.thickness.min.toFixed(2)} mm)`);
   }
 });
 
-test('short end rings keep the STL wall (the upright ring edge only limits the vertical offset)', () => {
+test('tube STL end rings are round inside and out, whatever the number of sides', () => {
+  for (const n of [3, 4, 6, 12]) {
+    for (const chir of [1, -1]) {
+      const d = computeDesign(P({ n, chir, ringBottom: 12, ringTop: 7 }));
+      ok(d.valid, `n ${n} valid`);
+      const m = tubeMesh(d, { compress: 0 });
+      const P3 = m.positions, h = d.lengths.deployed;
+      for (const z of [-12, h + 7]) {
+        const radii = [];
+        for (let q = 0; q < P3.length; q += 3) if (Math.abs(P3[q + 2] - z) < 1e-9) radii.push(Math.hypot(P3[q], P3[q + 1]));
+        ok(radii.length >= 2 * 96, `n ${n}: ${radii.length} points on the rim`);
+        for (const r of radii) ok(Math.abs(r - d.R) < 1e-6 || Math.abs(r - (d.R - m.wall)) < 0.01 * m.wall, `n ${n}: radius ${r.toFixed(3)}`);
+      }
+    }
+  }
+});
+
+test('short end rings keep the STL wall (a ring shorter than the wall is a solid plate)', () => {
   for (const [key, over] of [['default', {}], ['disc12', PRESETS.disc12.params], ['tower8', PRESETS.tower8.params]]) {
     for (const [wall, exts] of [[0.8, [0.5, 1, 2]], [2, [5]]]) {
       const d0 = computeDesign(P({ ...over, wall, ext: 0 }));
@@ -148,7 +176,7 @@ test('short end rings keep the STL wall (the upright ring edge only limits the v
         const m = tubeMesh(d, { compress: 0 });
         const s = meshStats(binarySTL(m, m.header));
         ok(s.watertight && s.degenerate === 0, `${key} wall ${wall} ext ${ext} watertight`);
-        ok(m.thickness.min > 0.6 * m.wall, `${key} wall ${wall} ext ${ext}: thinnest ${m.thickness.min.toFixed(3)} mm (no rings ${bare.thickness.min.toFixed(3)})`);
+        ok(m.thickness.min >= Math.min(ext, 0.74 * m.wall) - 1e-9, `${key} wall ${wall} ext ${ext}: thinnest ${m.thickness.min.toFixed(3)} mm (no rings ${bare.thickness.min.toFixed(3)})`);
         near(s.bbox.min[2], -ext, 1e-3); near(s.bbox.max[2], d.lengths.deployed + ext, 1e-3);
         ok(s.volume > meshStats(binarySTL(bare, bare.header)).volume, `${key} ext ${ext}: rings add material`);
       }
@@ -164,31 +192,29 @@ test('bottom and top rings of different lengths, or only one: closed STL from -b
       const N = d.totalFloors, n = d.n;
       const { Hs, phis } = foldStates(d, 0);
       const t = buildTube(d, Hs, phis, { endRings: { bottom: rb, top: rt } });
-      eq(t.rings.length, N + 1 + (rb > 0) + (rt > 0), `${tag}: one rim per ring`);
-      eq(t.rimBottom, rb > 0 ? N + 1 : null); eq(t.rimTop, rt > 0 ? N + 1 + (rb > 0) : null);
+      const M = n * circleSteps(n), count = (r) => (r > 0 ? 2 * M + n * (circleSteps(n) - 1) : 0);   // wall, then lip
+      eq(t.rimBottom === null, rb === 0, `${tag}: a rim only with a ring`); eq(t.rimTop === null, rt === 0);
       near(t.zMin, -rb, 1e-12); near(t.zMax, t.height + rt, 1e-9);
       for (const E of t.edges) {
         if (E.family !== 'end') continue;
         eq(E.kind, (E.a[0] === 0 ? rb : rt) > 0 ? d.folds.end : 'cut', `${tag}: an end with a ring folds, one without is the cut edge`);
       }
-      eq(t.faces.filter((f) => f.floor === -1).length, rb > 0 ? 2 * n : 0, `${tag}: bottom ring faces`);
-      eq(t.faces.filter((f) => f.floor === N).length, rt > 0 ? 2 * n : 0, `${tag}: top ring faces`);
+      eq(t.faces.filter((f) => f.floor === -1).length, count(rb), `${tag}: bottom ring faces`);
+      eq(t.faces.filter((f) => f.floor === N).length, count(rt), `${tag}: top ring faces`);
       const m = tubeMesh(d, { compress: 0 });
       const s = meshStats(binarySTL(m, m.header));
       ok(s.watertight && s.degenerate === 0, `${tag}: watertight`);
       near(s.bbox.min[2], -rb, 1e-3, `${tag}: bottom`); near(s.bbox.max[2], d.lengths.deployed + rt, 1e-3, `${tag}: top`);
       eq(m.endRings.bottom, rb); eq(m.endRings.top, rt);
       ok(m.header.length <= 80 && m.header.includes(`${rb}/${rt}`), `${tag}: header ${m.header}`);
-      // a ring under 3 mm limits how far its inner corner may move up or down (see the short-ring test)
-      const least = Math.min(rb || Infinity, rt || Infinity) < 3 ? 0.6 : 0.74;
-      ok(m.thickness.min > least * m.wall, `${tag}: wall ${m.thickness.min.toFixed(2)} mm`);
+      ok(m.thickness.min >= Math.min(rb || Infinity, rt || Infinity, 0.74 * m.wall) - 1e-9, `${tag}: wall ${m.thickness.min.toFixed(2)} mm`);
       const v = tubeViewMesh(d, 0, 'uniform', null);
-      eq(v.nV, t.rings.length * n); near(v.zMin, -rb, 1e-12); near(v.zMax, d.lengths.deployed + rt, 1e-9);
-      eq(Array.from(v.faceRing).filter((r) => r === 1).length, rb > 0 ? 2 * n : 0, `${tag}: bottom ring in the 3-D view`);
-      eq(Array.from(v.faceRing).filter((r) => r === 2).length, rt > 0 ? 2 * n : 0, `${tag}: top ring in the 3-D view`);
+      eq(v.nV, t.rings.reduce((sum, r) => sum + r.length, 0)); near(v.zMin, -rb, 1e-12); near(v.zMax, d.lengths.deployed + rt, 1e-9);
+      eq(Array.from(v.faceRing).filter((r) => r === 1).length, count(rb), `${tag}: bottom ring in the 3-D view`);
+      eq(Array.from(v.faceRing).filter((r) => r === 2).length, count(rt), `${tag}: top ring in the 3-D view`);
       let cuts = 0;
       for (let e = 0; e < v.nE; e++) if (v.edgeKind[e] === 2) { cuts++; eq(v.edgeNeed[e], 1, 'a cut edge borders one face'); }
-      eq(cuts, 2 * n, `${tag}: two open ends`);
+      eq(cuts, (rb > 0 ? M : n) + (rt > 0 ? M : n), `${tag}: two open ends`);
     }
   }
   eq(JSON.stringify(ringHeights(12)), JSON.stringify({ bottom: 12, top: 12 }));
@@ -230,13 +256,12 @@ test('mold border is left out beside an end ring too narrow for both ridges, and
   }
 });
 
-test('tube STL keeps its wall where floors meet: same-hand floors and end-ring corners split the inner vertex', () => {
+test('tube STL keeps its wall where floors meet: same-hand floors split the inner vertex', () => {
   const shell = (m) => {     // volume / (outer area x wall): about 1 for a shell of even thickness
-    const P = m.positions, T = m.triangles, nv = (P.length / 3 - m.splitVertices) / 2;
+    const P = m.positions, T = m.triangles;
     let area = 0;
-    for (let t = 0; t < T.length / 3; t++) {
+    for (let t = 0; t < m.outerTriangles; t++) {                             // outer faces come first
       const a = 3 * T[3 * t], b = 3 * T[3 * t + 1], c = 3 * T[3 * t + 2];
-      if (a >= 3 * nv || b >= 3 * nv || c >= 3 * nv) break;            // outer faces come first
       const u = [P[b] - P[a], P[b + 1] - P[a + 1], P[b + 2] - P[a + 2]], v = [P[c] - P[a], P[c + 1] - P[a + 1], P[c + 2] - P[a + 2]];
       area += norm(cross(u, v)) / 2;
     }
@@ -301,14 +326,14 @@ test('tube STL header fits 80 bytes without cutting the fold state', () => {
   ok(short.header.includes('units mm') && short.header.includes('rings 20'), 'short headers keep every part');
 });
 
-test('3-D paint order: end planes separate the rings from the body; ring panels sort as one', () => {
+test('3-D paint order: end planes separate the rings from the body', () => {
   for (const over of [{}, { chir: -1 }, { stacking: 'helical', stack: 2 }]) {
     const d = computeDesign(P({ ...over, ext: 20 }));
     const m = tubeViewMesh(d, 0, 'uniform', null);
     // any depths and facing will do: the rule is about groups, not about this pose
     const depth = Float64Array.from({ length: m.nF }, (_, f) => ((f * 7919) % 101) / 7);
     const front = new Uint8Array(m.nF);
-    for (let f = 0; f < m.nF; f++) front[f] = m.faceRing[f] ? (m.facePair[f] >= 0 ? Math.min(f, m.facePair[f]) % 3 === 0 : 1) : f % 2;
+    for (let f = 0; f < m.nF; f++) front[f] = f % 3 === 0;
     const pos = (order) => { const p = new Int32Array(m.nF); order.forEach((f, i) => { p[f] = i; }); return p; };
     const firstBody = (p) => Math.min(...Array.from(p).filter((_, f) => !m.faceRing[f]));
     const lastBody = (p) => Math.max(...Array.from(p).filter((_, f) => !m.faceRing[f]));
@@ -319,8 +344,6 @@ test('3-D paint order: end planes separate the rings from the body; ring panels 
         if (!m.faceRing[f]) continue;
         const far = m.faceRing[f] === 1 ? bottomFar : topFar;
         ok(far ? p[f] < fb : p[f] > lb, `ring face ${f} ${far ? 'before' : 'after'} the body (eye z ${eyeZ})`);
-        const g = m.facePair[f];
-        ok(g >= 0 && Math.abs(p[f] - p[g]) === 1, 'both halves of a ring panel are drawn together');
         for (let h = 0; h < m.nF; h++) {
           if (m.faceRing[h] === m.faceRing[f] && front[h] && !front[f]) ok(p[f] < p[h], 'inside of a ring before its outside');
         }
