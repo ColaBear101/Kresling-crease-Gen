@@ -1,5 +1,10 @@
 # Kresling Studio
 
+> [!IMPORTANT]
+> **This project has moved to [VRwhatsat4/Kresling-Gen](https://github.com/VRwhatsat4/Kresling-Gen).**
+> This repository is archived and no longer updated. The full history is in the new one, and
+> the app is still at [kreslinggen.vercel.app](https://kreslinggen.vercel.app).
+
 Design Kresling origami tubes in the browser: an exact crease pattern you can print and
 fold, a 3-D preview that folds the way the paper does, a mechanics model of the snap,
 and the files to make it: PDF, SVG, PNG, DXF, an STL tube and STL embossing plates.
